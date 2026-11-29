@@ -1,7 +1,9 @@
-name: weekly-refresh
+name: feed-refresh
 on:
   schedule:
-    - cron: "0 2 * * 0"   # every Sunday 02:00 UTC (~7:30am IST)
+    # Sun, Wed, Fri 02:00 UTC (~7:30am IST) — premium/ultra refresh cadence.
+    # The feed is a single JSON, so free users also benefit.
+    - cron: "0 2 * * 0,3,5"
   workflow_dispatch:       # manual "Run workflow" button too
 
 permissions:

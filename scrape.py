@@ -46,6 +46,44 @@ def text(card, sel):
     return clean(el.get_text()) if el else ""
 
 
+MONTHS = {m.lower(): i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July",
+     "August", "September", "October", "November", "December"], 1)}
+MONTHS.update({m[:3].lower(): i for m, i in list(MONTHS.items())})
+
+
+def parse_date(raw):
+    """Parses 'Oct 30, 2026', '30 Oct 2026', '2026-10-30' etc. → date or None."""
+    if not raw:
+        return None
+    s = clean(raw)
+    # Strip a leading weekday ("Sat, 21 Nov, 2026 ...") so the date parses.
+    s = re.sub(r"^(Mon|Tue|Tues|Wed|Thu|Thur|Thurs|Fri|Sat|Sun)[a-z]*,\s*", "", s, flags=re.I)
+    try:
+        from datetime import date
+        iso = date.fromisoformat(s[:10])
+        return iso
+    except ValueError:
+        pass
+    m = re.match(r"([A-Za-z]{3,9})\.?\s+(\d{1,2}),?\s+(\d{4})", s)
+    if m and m.group(1).lower() in MONTHS:
+        return date(int(m.group(3)), MONTHS[m.group(1).lower()], int(m.group(2)))
+    m = re.match(r"(\d{1,2})\.?\s+([A-Za-z]{3,9})\.?,?\s+(\d{4})", s)
+    if m and m.group(2).lower() in MONTHS:
+        return date(int(m.group(3)), MONTHS[m.group(2).lower()], int(m.group(1)))
+    return None
+
+
+def is_expired(deadline=None, end=None):
+    """True only when we can confidently parse a date and it is in the past."""
+    from datetime import date
+    today = date.today()
+    for d in (end, deadline):
+        if d is not None and d < today:
+            return True
+    return False
+
+
 # ─── Internships: Internshala ────────────────────────────────────────────────
 
 def internshala(keyword, pages=1):
@@ -67,6 +105,14 @@ def internshala(keyword, pages=1):
                   text(card, ".row-1-item.locations")
             body = clean(card.get_text())
             m = re.search(r"\b\d+\s*(?:Month|Week)s?\b", body)
+            logo_img = card.select_one("img[src*='logo'], img[data-src*='logo'], img")
+            logo = (logo_img.get("src") or logo_img.get("data-src") or "").strip() if logo_img else ""
+            if not logo or "placeholder_logo" in logo:
+                logo = None
+            elif logo.startswith("/"):
+                logo = "https://internshala.com" + logo
+            deadline = None
+            stipend = text(card, ".stipend") or None
             items.append({
                 "type": "internship",
                 "title": clean(a.get_text()),
@@ -74,8 +120,9 @@ def internshala(keyword, pages=1):
                 "location": loc,
                 "link": "https://internshala.com" + a.get("href", ""),
                 "duration": m.group(0) if m else None,
-                "stipend": text(card, ".stipend") or None,
-                "deadline": None,
+                "stipend": stipend,
+                "deadline": deadline,
+                "logo": logo,
                 "source": "internshala",
             })
     return items
@@ -119,6 +166,17 @@ def allevents(city):
         date_text = text(card, "[class*=date]") or None
         price = text(card, "[class*=price]").lower()
         is_free = True if "free" in price else (False if re.search(r"(inr|₹|\d)", price) else None)
+        banner = card.select_one("[class*=banner]")
+        style = banner.get("style", "") if banner else ""
+        m = re.search(r"url\(([^)]+)\)", style)
+        banner_url = m.group(1).strip("'\" ") if m else None
+        if not banner_url:
+            # Fall back to the organizer avatar shown next to the event.
+            img = card.select_one("img[src]")
+            if img:
+                src = (img.get("src") or "").strip()
+                if src.startswith("http") and "placeholder" not in src:
+                    banner_url = src
         items.append({
             "type": "event",
             "title": title,
@@ -128,6 +186,7 @@ def allevents(city):
             "duration": date_text,
             "stipend": None,
             "deadline": None,
+            "logo": banner_url,
             "is_free": is_free,
             "source": "allevents",
         })
@@ -174,6 +233,7 @@ def eventbrite(city):
                 "duration": duration,
                 "stipend": None,
                 "deadline": None,
+                "logo": ev.get("image"),
                 "source": "eventbrite",
             })
     return items
@@ -209,6 +269,24 @@ def main():
             unique.append(it)
     if args.details:
         fetch_deadlines([i for i in unique if i["type"] == "internship"], args.details)
+
+    # Drop only the confidently-expired items (deadline already past, or an
+    # event whose date is over). Unparseable dates are kept — we can't tell.
+    fresh = []
+    for it in unique:
+        if it["type"] == "internship":
+            if is_expired(deadline=parse_date(it.get("deadline"))):
+                continue
+        else:
+            dur = it.get("duration") or ""
+            end_part = dur.split(" to ")[-1] if " to " in dur else dur
+            if is_expired(end=parse_date(end_part)):
+                continue
+        fresh.append(it)
+    dropped = len(unique) - len(fresh)
+    if dropped:
+        print(f"dropped {dropped} expired items")
+    unique = fresh
 
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(json.dumps({
