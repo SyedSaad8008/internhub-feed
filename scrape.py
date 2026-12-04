@@ -211,6 +211,21 @@ def amazon():
 
 # --- Events ------------------------------------------------------------------------
 
+def _unwrap_cdn(url):
+    """AllEvents serves some banners as `<cdn>/aHR0...avif`: a base64-wrapped copy
+    of the original image that phones cannot decode. Unwrap it to the source."""
+    if not url:
+        return url
+    m = re.search(r"aHR0[A-Za-z0-9_=-]{24,}", url)
+    if not m:
+        return url
+    seg = m.group(0)
+    try:
+        decoded = base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)).decode("utf-8", "ignore")
+        return decoded if decoded.startswith("http") else url
+    except Exception:
+        return url
+
 def _allevents_image(card):
     """Banner URL. AllEvents wraps the original image in a base64 CDN URL that is
     served as AVIF (not decodable in-app) - unwrap it back to the source JPEG/PNG."""
@@ -218,18 +233,10 @@ def _allevents_image(card):
     m = re.search(r"url\(([^)]+)\)", banner.get("style", "") if banner else "")
     url = m.group(1).strip("'\" ") if m else None
     if url:
-        tail = url.rsplit("/", 1)[-1]
-        if re.fullmatch(r"[A-Za-z0-9_\-=]{24,}", tail):
-            try:
-                decoded = base64.urlsafe_b64decode(tail + "=" * (-len(tail) % 4)).decode("utf-8", "ignore")
-                if decoded.startswith("http"):
-                    return decoded
-            except Exception:
-                pass
-        return url
+        return _unwrap_cdn(url)
     img = card.select_one("img[src]")
     src = (img.get("src") or "").strip() if img else ""
-    return src if src.startswith("http") and "placeholder" not in src else None
+    return _unwrap_cdn(src) if src.startswith("http") and "placeholder" not in src else None
 
 
 def allevents(city, category):
