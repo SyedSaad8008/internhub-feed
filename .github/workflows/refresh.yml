@@ -1,8 +1,7 @@
 name: feed-refresh
 on:
   schedule:
-    # Sun, Wed, Fri 02:00 UTC (~7:30am IST) — premium/ultra refresh cadence.
-    # The feed is a single JSON, so free users also benefit.
+    # Sun, Wed, Fri 02:00 UTC (~7:30am IST) - the cadence premium/ultra users get.
     - cron: "0 2 * * 0,3,5"
   workflow_dispatch:       # manual "Run workflow" button too
 
@@ -18,8 +17,19 @@ jobs:
         with: { python-version: "3.12" }
       - run: pip install httpx beautifulsoup4
       - run: python scrape.py --details 40
+      - name: Sunday snapshot for the free tier
+        # Free users only ever see the Sunday refresh: keep feed-free.json as
+        # the most recent Sunday run (or the first run, if it has never existed).
+        run: |
+          if [ "$(date -u +%u)" = "7" ] || [ ! -f data/feed-free.json ]; then
+            cp data/feed.json data/feed-free.json
+            echo "free-tier snapshot updated"
+          else
+            echo "not Sunday - free-tier snapshot unchanged"
+          fi
       - run: |
           git config user.name "bot" && git config user.email "bot@users.noreply.github.com"
-          git add data/feed.json
-          git commit -m "weekly refresh $(date -u +%F)" || echo "no changes"
+          git add data/feed.json data/feed-free.json
+          git commit -m "feed refresh $(date -u +%F)" || echo "no changes"
+          git pull --rebase origin main || true
           git push
