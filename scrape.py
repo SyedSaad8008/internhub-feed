@@ -426,7 +426,7 @@ def mlh():
             country = (prop("addressCountry") or "").upper()
             place_el = card.select_one('[itemprop="location"] [itemprop="name"]')
             place = clean(place_el.get_text()) if place_el else ""
-            if not (online or country == "IN" or "india" in place.lower()):
+            if not (online or country == "IN" or re.search(r"\bindia\b", place.lower())):
                 continue
             start, end = _day(prop("startDate")), _day(prop("endDate"))
             seen.add(link)
