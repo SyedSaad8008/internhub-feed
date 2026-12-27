@@ -10,9 +10,11 @@ Sources (all free, public listing pages / endpoints):
   Internshala  - internships (24 keywords x N pages)
   Amazon Jobs  - internship postings in India
   AllEvents.in - workshops, hackathons, tech events, bootcamps, career fairs per city
-  Eventbrite   - workshops per city
+  Eventbrite   - workshops per city (blocks GitHub's servers: local runs only)
   Devpost      - open online hackathons
+  MLH          - MLH-season hackathons that are in India or online
   Codeforces   - upcoming rated contests
+  CTFtime      - upcoming security CTFs
 """
 import argparse
 import base64
@@ -183,22 +185,43 @@ def fetch_deadlines(items, limit=40):
     return items
 
 
-def amazon():
-    data = get("https://www.amazon.jobs/en/search.json?result_type=recent&query=internship"
-               "&loc_query=India&size=50&offset=0", as_json=True)
+def amazon(pages=6):
+    """Amazon's search ignores `loc_query`. Putting the country into the query
+    and keeping only IN-country postings is what actually returns India roles;
+    results come 10 at a time, stepped through with `offset`."""
     items = []
-    for job in data.get("jobs", []) or []:
+    for page in range(pages):
+        offset = "" if page == 0 else f"&offset={page * 10}"
+        data = get("https://www.amazon.jobs/en/search.json?result_type=recent&sort_by=relevance"
+                   f"&base_query=internship+India{offset}", as_json=True)
+        jobs = data.get("jobs", []) or []
+        if not jobs:
+            break
+        items += _amazon_items(jobs)
+    seen, unique = set(), []  # a posting can repeat across pages
+    for it in items:
+        if it["link"] not in seen:
+            seen.add(it["link"])
+            unique.append(it)
+    return unique
+
+
+def _amazon_items(jobs):
+    items = []
+    for job in jobs:
         title = clean(job.get("title") or "")
         path = job.get("job_path") or ""
-        if "intern" not in title.lower() or not path:
+        if not path or (job.get("country_code") or "")[:2] != "IN":  # "IN" or "IND"
             continue
-        parts = [p.strip() for p in (job.get("location") or "").split(",") if p.strip()]
+        if "intern" not in title.lower() and not job.get("is_intern"):
+            continue
+        city = clean(job.get("city") or "")
         link = "https://www.amazon.jobs" + path if path.startswith("/") else path
         items.append({
             "type": "internship",
             "title": title.title(),
             "company": "Amazon",
-            "location": parts[-1] if parts else "India",
+            "location": city or "India",
             "link": link,
             "duration": job.get("job_schedule_type") or None,
             "stipend": None,
@@ -370,6 +393,91 @@ def codeforces():
     return items
 
 
+def mlh():
+    """Major League Hacking season calendar. Each card is a schema.org Event, so
+    the data is read straight from its microdata. Keeps India + online events."""
+    year = date.today().year
+    items, seen = [], set()
+    for season in (str(year), str(year + 1)):
+        try:
+            soup = get(f"https://mlh.io/seasons/{season}/events", tag=f"mlh_{season}")
+        except Exception as e:
+            print(f"mlh[{season}] failed: {str(e)[:70]}")
+            continue
+        for card in soup.select('a[itemtype="https://schema.org/Event"]'):
+
+            def prop(name):
+                el = card.select_one(f'[itemprop="{name}"]')
+                if not el:
+                    return None
+                for attr in ("content", "datetime", "src", "href"):
+                    if el.get(attr):
+                        return el[attr].strip()
+                return clean(el.get_text()) or None
+
+            # The only itemProp="name" in a card belongs to the hidden place
+            # block; the event's own title is the card heading.
+            title_el = card.select_one("h4")
+            title = clean(title_el.get_text()) if title_el else ""
+            link = prop("url") or ""
+            if not (title and link) or link in seen:
+                continue
+            online = "Online" in (prop("eventAttendanceMode") or "")
+            country = (prop("addressCountry") or "").upper()
+            place_el = card.select_one('[itemprop="location"] [itemprop="name"]')
+            place = clean(place_el.get_text()) if place_el else ""
+            if not (online or country == "IN" or "india" in place.lower()):
+                continue
+            start, end = _day(prop("startDate")), _day(prop("endDate"))
+            seen.add(link)
+            items.append({
+                "type": "event",
+                "title": title,
+                "company": "MLH",
+                "location": "Online" if online else (place or "India"),
+                "link": link,
+                "duration": f"{start} to {end}" if start and end else start,
+                "stipend": None,
+                "deadline": None,
+                "logo": prop("image"),
+                "is_free": {"true": True, "false": False}.get((prop("isAccessibleForFree") or "").lower()),
+                "category": "Hackathon",
+                "source": "mlh",
+            })
+    return items
+
+
+def ctftime():
+    """Upcoming security CTFs from CTFtime's public API (next 120 days)."""
+    now = int(datetime.now(tz=timezone.utc).timestamp())
+    data = get(f"https://ctftime.org/api/v1/events/?limit=50&start={now}&finish={now + 120 * 86400}",
+               as_json=True)
+    items = []
+    for ev in data if isinstance(data, list) else []:
+        title, link = clean(ev.get("title") or ""), ev.get("ctftime_url") or ""
+        if not (title and link):
+            continue
+        organizers = ev.get("organizers") or []
+        start, end = _day(ev.get("start")), _day(ev.get("finish"))
+        items.append({
+            "type": "event",
+            "title": title,
+            "company": clean(organizers[0].get("name")) if organizers else "CTFtime",
+            "location": clean(ev.get("location") or "") or "Online",
+            "link": link,
+            "duration": f"{start} to {end}" if start and end else start,
+            "stipend": None,
+            "deadline": None,
+            "logo": ev.get("logo") or None,
+            "is_free": True,
+            "category": "CTF",
+            "source": "ctftime",
+        })
+        if len(items) >= 40:
+            break
+    return items
+
+
 # --- Main --------------------------------------------------------------------------
 
 def main():
@@ -419,7 +527,7 @@ def main():
         except Exception as e:
             print(f"eventbrite[{city}] failed: {str(e)[:70]}")
     items += interleave(event_groups)
-    for name, fn in (("devpost", devpost), ("codeforces", codeforces)):
+    for name, fn in (("devpost", devpost), ("codeforces", codeforces), ("mlh", mlh), ("ctftime", ctftime)):
         try:
             got = fn()
             items += got
