@@ -6,15 +6,20 @@ Run:
   python scrape.py --debug             # also saves raw HTML so you can fix selectors
   python scrape.py --details 40        # also fetch detail pages to grab "Apply by" deadlines
 
-Sources (all free, public listing pages / endpoints):
+Sources (all free, public listing pages / endpoints; nothing behind a login or a
+captcha). None of these sites' robots.txt disallows the pages we read, and each
+source is fetched at the pace its robots.txt asks for (PAUSE / per-source pause).
+
   Internshala  - internships (24 keywords x N pages)
   Amazon Jobs  - internship postings in India
   AllEvents.in - workshops, hackathons, tech events, bootcamps, career fairs per city
-  Eventbrite   - workshops per city (blocks GitHub's servers: local runs only)
   Devpost      - open online hackathons
   MLH          - MLH-season hackathons that are in India or online
   Codeforces   - upcoming rated contests
   CTFtime      - upcoming security CTFs
+
+To stop using a platform immediately (for example if it asks us to), add its
+name to DISABLED_SOURCES below - no other change is needed.
 """
 import argparse
 import base64
@@ -33,7 +38,10 @@ UA = {
     "Accept-Language": "en-IN,en;q=0.9",
 }
 OUT = pathlib.Path("data/feed.json")
-PAUSE = 0.6  # seconds between requests - keep the run at human-browsing pace
+PAUSE = 1.0  # seconds between requests - Internshala's robots.txt asks for a 1 s delay
+ALLEVENTS_PAUSE = 10  # AllEvents' robots.txt asks for a 10 s crawl delay
+# Platforms listed here are skipped entirely on the next run.
+DISABLED_SOURCES = set()
 
 DEFAULT_KEYWORDS = [
     "python", "web development", "data science", "machine learning", "marketing",
@@ -52,8 +60,8 @@ AMAZON_LOGO = ("https://upload.wikimedia.org/wikipedia/commons/thumb/a/a9/"
                "Amazon_logo.svg/640px-Amazon_logo.svg.png")
 
 
-def get(url, tag="", debug=False, as_json=False):
-    time.sleep(PAUSE)
+def get(url, tag="", debug=False, as_json=False, pause=PAUSE):
+    time.sleep(pause)
     r = httpx.get(url, headers={**UA, "Accept": "application/json" if as_json else "text/html"},
                   timeout=30, follow_redirects=True)
     r.raise_for_status()
@@ -265,7 +273,8 @@ def _allevents_image(card):
 def allevents(city, category):
     """Events for one city + category. Cards are <li.event-card> with data-* attrs."""
     slug = ALLEVENTS_SLUGS.get(city, city)
-    soup = get(f"https://allevents.in/{slug}/{category}", tag=f"allevents_{slug}_{category}")
+    soup = get(f"https://allevents.in/{slug}/{category}", tag=f"allevents_{slug}_{category}",
+               pause=ALLEVENTS_PAUSE)
     items = []
     for card in soup.select("li.event-card"):
         link = card.get("data-link") or ""
@@ -294,44 +303,6 @@ def allevents(city, category):
             "category": category,
             "source": "allevents",
         })
-    return items
-
-
-def eventbrite(city):
-    """Eventbrite server-renders a schema.org ItemList - parse it directly.
-    (Eventbrite blocks GitHub's datacenter IPs, so this source only works locally.)"""
-    url = ("https://www.eventbrite.com/d/online/workshops--all/" if city == "online"
-           else f"https://www.eventbrite.com/d/india--{city}/workshops--all/")
-    soup = get(url, tag=f"eventbrite_{city}")
-    items = []
-    for s in soup.select('script[type="application/ld+json"]'):
-        try:
-            data = json.loads(s.string)
-        except Exception:
-            continue
-        if not (isinstance(data, dict) and data.get("@type") == "ItemList"):
-            continue
-        for entry in data.get("itemListElement", []):
-            ev = entry.get("item") or {}
-            link, title = ev.get("url") or "", clean(ev.get("name") or "")
-            if not (link and title):
-                continue
-            online = "OnlineEventAttendanceMode" in str(ev.get("eventAttendanceMode", ""))
-            start, end = _day(ev.get("startDate")), _day(ev.get("endDate"))
-            items.append({
-                "type": "event",
-                "title": title,
-                "company": (ev.get("organizer") or {}).get("name") or "Organizer",
-                "location": "Online" if online else ((ev.get("location") or {}).get("name") or city.title()),
-                "link": link,
-                "duration": f"{start} to {end}" if start and end else start,
-                "stipend": None,
-                "deadline": None,
-                "logo": ev.get("image"),
-                "is_free": ev.get("isAccessibleForFree"),
-                "category": "Workshop",
-                "source": "eventbrite",
-            })
     return items
 
 
@@ -491,7 +462,7 @@ def main():
 
     # Internships: interleave across keywords so the top of the feed is varied.
     keyword_pages = []
-    for kw in DEFAULT_KEYWORDS:
+    for kw in ([] if "internshala" in DISABLED_SOURCES else DEFAULT_KEYWORDS):
         try:
             pages = internshala(kw, args.pages)
             keyword_pages.append(pages)
@@ -502,6 +473,9 @@ def main():
     for page in range(depth):
         items += interleave([p[page] for p in keyword_pages if page < len(p)])
     for name, fn in (("amazon", amazon),):
+        if name in DISABLED_SOURCES:
+            print(f"{name}: skipped")
+            continue
         try:
             got = fn()
             items += got
@@ -511,7 +485,7 @@ def main():
 
     # Events: interleave across city + category so the top of the feed is varied.
     event_groups = []
-    for city in DEFAULT_CITIES:
+    for city in ([] if "allevents" in DISABLED_SOURCES else DEFAULT_CITIES):
         categories = ALLEVENTS_CATEGORIES[:3] if city == "online" else ALLEVENTS_CATEGORIES
         for category, _ in categories:
             try:
@@ -520,14 +494,11 @@ def main():
                 print(f"allevents[{city}/{category}]: {len(got)}")
             except Exception as e:
                 print(f"allevents[{city}/{category}] failed: {e}")
-        try:
-            got = eventbrite(city)
-            event_groups.append(got)
-            print(f"eventbrite[{city}]: {len(got)}")
-        except Exception as e:
-            print(f"eventbrite[{city}] failed: {str(e)[:70]}")
     items += interleave(event_groups)
     for name, fn in (("devpost", devpost), ("codeforces", codeforces), ("mlh", mlh), ("ctftime", ctftime)):
+        if name in DISABLED_SOURCES:
+            print(f"{name}: skipped")
+            continue
         try:
             got = fn()
             items += got
